@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Peta Rute Gelang</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light;--bg:#f3f7f6;--fg:#10272c;--bar:#12343b;--btn:#fff;--btnfg:#12343b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1f23;--fg:#e4eeec;--bar:#08151a}}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;font:15px Barlow,system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{background:var(--bar);color:#fff;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+h1{font-size:19px;margin:0 auto 0 0}
+button,label{font-family:inherit;font-size:14px;font-weight:600;background:var(--btn);color:var(--btnfg);border:0;border-radius:6px;padding:8px 12px;cursor:pointer}
+label:focus-within,button:focus-visible{outline:3px solid #f2b134}
+input{position:absolute;opacity:0;width:1px;height:1px}
+#stats{display:flex;flex-wrap:wrap;gap:6px 24px;padding:10px 12px}
+#stats b{font-size:20px;margin-left:4px}
+#msg{padding:0 12px 8px}
+#map{flex:1;min-height:320px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Peta Rute Gelang</h1>
+  <label>Buka berkas<input id="file" type="file" multiple></label>
+  <button id="rec">Mulai rekam</button>
+  <button id="save">Simpan GPX</button>
+</header>
+<div id="stats">
+  <span>Jarak <b id="d">0,00 km</b></span><span>Durasi <b id="w">0:00:00</b></span>
+  <span>Pace <b id="p">–</b></span><span>Tanjakan <b id="u">–</b></span><span>Detak rata-rata <b id="h">–</b></span>
+</div>
+<div id="msg" role="status">Buka berkas GPX, TCX, atau log ZIP, atau rekam rute dengan GPS HP.</div>
+<div id="map"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+const map = L.map('map').setView([-2.5, 118], 5);
+const tiles = n => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${n}/MapServer/tile/{z}/{y}/{x}`, {maxZoom: 19, attribution: 'Peta © Esri'});
+const street = tiles('World_Street_Map').addTo(map);
+L.control.layers({Jalan: street, Satelit: tiles('World_Imagery')}).addTo(map);
+const layer = L.featureGroup().addTo(map);
+let segs = [], points = [], watch = null, rec = [];
+
+const dist = (a, b) => map.distance([a.lat, a.lon], [b.lat, b.lon]);
+const two = n => String(n).padStart(2, '0');
+
+function stats() {
+  let m = 0, ms = 0, up = 0, hasEle = false, hr = 0, n = 0;
+  for (const s of segs) {
+    let ref = null;
+    s.forEach((p, i) => {
+      if (i) m += dist(s[i - 1], p);
+      if (p.ele != null) {
+        hasEle = true;
+        if (ref == null || p.ele < ref) ref = p.ele;
+        else if (p.ele - ref >= 3) { up += p.ele - ref; ref = p.ele; }
+      }
+      if (p.hr) { hr += p.hr; n++; }
+    });
+    const t = s.filter(p => p.t);
+    if (t.length > 1) ms += t[t.length - 1].t - t[0].t;
+  }
+  const sec = Math.round(ms / 1000);
+  const pace = m > 50 && sec ? Math.round(sec / (m / 1000)) : 0;
+  $('d').textContent = (m / 1000).toFixed(2).replace('.', ',') + ' km';
+  $('w').textContent = `${Math.floor(sec / 3600)}:${two(Math.floor(sec / 60) % 60)}:${two(sec % 60)}`;
+  $('p').textContent = pace ? `${Math.floor(pace / 60)}:${two(pace % 60)} /km` : '–';
+  $('u').textContent = hasEle ? Math.round(up) + ' m' : '–';
+  $('h').textContent = n ? Math.round(hr / n) + ' bpm' : '–';
+}
+
+function draw() {
+  layer.clearLayers();
+  const dot = (p, color, tip) => L.circleMarker([p.lat, p.lon], {radius: 7, color: '#fff', fillColor: color, fillOpacity: 1}).bindTooltip(tip).addTo(layer);
+  for (const s of segs) {
+    if (!s.length) continue;
+    L.polyline(s.map(p => [p.lat, p.lon]), {color: '#c2185b', weight: 5}).addTo(layer);
+    dot(s[0], '#1b8a5a', 'Mulai');
+    dot(s[s.length - 1], '#c62828', 'Selesai');
+  }
+  points.forEach(p => dot(p, '#6a1b9a', 'Koordinat dari log'));
+  stats();
+}
+
+function parseXML(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const all = (n, tag) => [...n.getElementsByTagNameNS('*', tag)];
+  const val = (n, tag) => all(n, tag)[0]?.textContent;
+  const num = v => v == null || v === '' ? null : Number(v);
+  let groups = [...all(doc, 'trkseg'), ...all(doc, 'Track')];
+  if (!groups.length) groups = all(doc, 'rte');
+  return groups.map(g => [...all(g, 'trkpt'), ...all(g, 'rtept'), ...all(g, 'Trackpoint')].map(e => {
+    const beat = all(e, 'HeartRateBpm')[0];
+    return {
+      lat: num(e.getAttribute('lat') ?? val(e, 'LatitudeDegrees')),
+      lon: num(e.getAttribute('lon') ?? val(e, 'LongitudeDegrees')),
+      ele: num(val(e, 'ele') ?? val(e, 'AltitudeMeters')),
+      t: Date.parse(val(e, 'time') ?? val(e, 'Time')) || null,
+      hr: num(beat ? val(beat, 'Value') : val(e, 'hr'))
+    };
+  }).filter(p => p.lat != null && p.lon != null)).filter(s => s.length);
+}
+
+function parseLog(text, info) {
+  const re = /\b(?:latitude|lat)["']?\s*[=:]\s*["']?(-?\d{1,2}\.\d{3,}).{0,80}?\b(?:longitude|lon|lng)["']?\s*[=:]\s*["']?(-?\d{1,3}\.\d{3,})/gi;
+  for (const m of text.matchAll(re)) {
+    const lat = +m[1], lon = +m[2];
+    if ((lat || lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) points.push({lat, lon});
+  }
+  info.device ||= text.match(/deviceName=([^,)]*Band[^,)]*)/)?.[1].trim();
+  for (const [d] of text.matchAll(/^\d{4}-\d\d-\d\d/gm)) {
+    if (!info.a || d < info.a) info.a = d;
+    if (!info.b || d > info.b) info.b = d;
+  }
+}
+
+$('file').onchange = async e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (!files.length) return;
+  if (watch != null) stop();
+  say('Membaca berkas…');
+  segs = []; points = [];
+  const info = {logs: 0};
+  const handle = text => {
+    if (/<(gpx|TrainingCenterDatabase)\b/.test(text.slice(0, 2000))) segs.push(...parseXML(text));
+    else { parseLog(text, info); info.logs++; }
+  };
+  try {
+    for (const f of files) {
+      if (/\.zip$/i.test(f.name)) {
+        const zip = await JSZip.loadAsync(f);
+        for (const z of Object.values(zip.files)) if (!z.dir) handle(await z.async('string'));
+      } else handle(await f.text());
+    }
+  } catch (err) { say('Berkas tidak bisa dibaca: ' + err.message); return; }
+  draw();
+  if (layer.getLayers().length) map.fitBounds(layer.getBounds().pad(0.1), {maxZoom: 17});
+  let t = '';
+  if (info.logs) {
+    t = `${info.logs} log dibaca${info.device ? ' dari ' + info.device : ''}${info.a ? ` (${info.a} s.d. ${info.b})` : ''}: `;
+    t += points.length ? `${points.length} koordinat ditemukan (titik ungu). ` : 'tidak ada koordinat di dalamnya. ';
+  }
+  if (segs.length) t += `${segs.length} ruas rute ditampilkan.`;
+  say(t || 'Tidak ada titik rute di berkas ini.');
+};
+
+function stop(note) {
+  navigator.geolocation.clearWatch(watch);
+  watch = null;
+  $('rec').textContent = 'Mulai rekam';
+  say(note || (rec.length > 1 ? 'Rekaman selesai. Tekan Simpan GPX agar tidak hilang.' : 'Rekaman terlalu pendek.'));
+}
+
+$('rec').onclick = () => {
+  if (watch != null) return stop();
+  if (!navigator.geolocation) return say('Browser ini tidak mendukung GPS.');
+  rec = []; segs = [rec]; points = []; draw();
+  $('rec').textContent = 'Selesai rekam';
+  say('Mencari sinyal GPS…');
+  watch = navigator.geolocation.watchPosition(pos => {
+    const c = pos.coords;
+    if (c.accuracy > 30) return say(`Menunggu sinyal lebih akurat (±${Math.round(c.accuracy)} m)…`);
+    const p = {lat: c.latitude, lon: c.longitude, ele: c.altitude, t: pos.timestamp};
+    say('Merekam. Biarkan layar tetap menyala.');
+    if (rec.length && dist(rec[rec.length - 1], p) < 4) return;
+    rec.push(p); draw(); map.setView([p.lat, p.lon], 17);
+  }, err => {
+    if (err.code === 1) stop('Izin lokasi ditolak atau tidak tersedia untuk berkas lokal di browser ini.');
+    else say('Sinyal GPS belum didapat: ' + err.message);
+  }, {enableHighAccuracy: true});
+};
+
+$('save').onclick = () => {
+  if (!segs.some(s => s.length)) return say('Belum ada rute untuk disimpan.');
+  const body = segs.map(s => '<trkseg>' + s.map(p => `<trkpt lat="${p.lat}" lon="${p.lon}">${p.ele != null ? `<ele>${p.ele}</ele>` : ''}${p.t ? `<time>${new Date(p.t).toISOString()}</time>` : ''}</trkpt>`).join('') + '</trkseg>').join('');
+  const xml = `<?xml version="1.0"?><gpx version="1.1" creator="Peta Rute Gelang" xmlns="http://www.topografix.com/GPX/1/1"><trk>${body}</trk></gpx>`;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([xml], {type: 'application/gpx+xml'}));
+  a.download = 'rute.gpx';
+  a.click();
+};
+</script>
+</body>
+</html>
